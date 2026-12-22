@@ -16,6 +16,19 @@ const fsp = require('fs').promises;
 const exifr = require('exifr');
 const logger = require('../utils/logger');
 
+let nativePhotoExif; // undefined = not loaded yet, null = unavailable
+function getNativePhotoExif() {
+  if (process.env.PICPEAK_DISABLE_NATIVE === '1') return null;
+  if (nativePhotoExif !== undefined) return nativePhotoExif;
+  try {
+    nativePhotoExif = require(path.join(__dirname, '../../native/photo-exif'));
+  } catch (err) {
+    logger.debug(`Native photo-exif addon unavailable; falling back to exifr: ${err.message}`);
+    nativePhotoExif = null;
+  }
+  return nativePhotoExif;
+}
+
 const EXIF_TAGS = ['Make', 'Model', 'LensModel', 'FocalLength', 'FNumber', 'ExposureTime', 'ISO'];
 const MAX_TEXT_LENGTH = 100;
 
@@ -125,12 +138,33 @@ function normalizeExif(raw) {
  * which leaves the column NULL for a later run. Never throws.
  */
 async function extractPhotoExif(filePath) {
+  const native = getNativePhotoExif();
+  if (native) {
+    try {
+      return await native.extractPhotoExif(filePath);
+    } catch (error) {
+      logger.debug(`Native photo-exif failed for ${path.basename(String(filePath))}, falling back to exifr: ${error.message}`);
+    }
+  }
   try {
     return normalizeExif(await parseExif(filePath, { pick: EXIF_TAGS }));
   } catch (error) {
     logger.debug(`Could not read EXIF details from ${path.basename(String(filePath))}: ${error.message}`);
     return error && error.code ? null : {};
   }
+}
+
+/** Batch camera-detail extraction using the native rayon pool when available. */
+async function extractPhotoExifBatch(filePaths) {
+  const native = getNativePhotoExif();
+  if (native && typeof native.extractPhotoExifBatch === 'function') {
+    try {
+      return await native.extractPhotoExifBatch(filePaths);
+    } catch (error) {
+      logger.debug(`Native photo-exif batch failed, falling back to sequential exifr: ${error.message}`);
+    }
+  }
+  return Promise.all(filePaths.map((filePath) => extractPhotoExif(filePath)));
 }
 
 /** The exif_json column for an ingest path; no column when the file could not be read. */
@@ -150,4 +184,17 @@ function parseStoredExif(value) {
   return Object.keys(exif).length ? exif : null;
 }
 
-module.exports = { extractPhotoExif, exifColumn, normalizeExif, parseStoredExif, parseExif };
+/** Single-open combined ingest metadata (EXIF + capture dates + credit). */
+async function extractIngestMetadata(filePath) {
+  const native = getNativePhotoExif();
+  if (native && typeof native.extractIngestMetadata === 'function') {
+    try {
+      return await native.extractIngestMetadata(filePath);
+    } catch (error) {
+      logger.debug(`Native extractIngestMetadata failed for ${path.basename(String(filePath))}: ${error.message}`);
+    }
+  }
+  return null;
+}
+
+module.exports = { extractPhotoExif, extractPhotoExifBatch, extractIngestMetadata, getNativePhotoExif, exifColumn, normalizeExif, parseStoredExif, parseExif };

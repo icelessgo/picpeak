@@ -27,7 +27,7 @@ const { db } = require('../database/db');
 const logger = require('../utils/logger');
 const { sanitizeName } = require('../utils/personName');
 const { parseBooleanInput } = require('../utils/parsers');
-const { parseExif } = require('./photoExif');
+const { parseExif, getNativePhotoExif } = require('./photoExif');
 
 // 'account': the uploading admin account's credit name (issue 743), used when
 // the file carries no EXIF name. EXIF found later still replaces it.
@@ -99,6 +99,20 @@ function creditFromMetadata(meta) {
  * metadata, or one exifr cannot parse, simply has no credit.
  */
 async function extractExifCredit(filePath) {
+  const native = typeof getNativePhotoExif === 'function' ? getNativePhotoExif() : null;
+  if (native && typeof native.extractIngestMetadata === 'function') {
+    try {
+      const meta = await native.extractIngestMetadata(filePath);
+      if (!meta || !meta.credit) return null;
+      return creditFromMetadata({
+        Artist: meta.credit.artist,
+        creator: meta.credit.creator,
+        Copyright: meta.credit.copyright,
+      });
+    } catch (error) {
+      logger.debug(`Native EXIF credit read failed for ${path.basename(String(filePath))}, falling back: ${error.message}`);
+    }
+  }
   try {
     // Asking for XMP makes exifr read on for a few chunks, not to the end:
     // a JPEG's EXIF segment further back is looked at when no credit came up

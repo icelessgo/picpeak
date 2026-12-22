@@ -7,7 +7,20 @@
  */
 
 const crypto = require('crypto');
+const path = require('path');
 const pLimit = require('p-limit');
+
+let nativePhotoEdit;
+function getNativePhotoEdit() {
+  if (process.env.PICPEAK_DISABLE_NATIVE === '1') return null;
+  if (nativePhotoEdit !== undefined) return nativePhotoEdit;
+  try {
+    nativePhotoEdit = require(path.join(__dirname, '../../native/photo-edit'));
+  } catch {
+    nativePhotoEdit = null;
+  }
+  return nativePhotoEdit;
+}
 const { db } = require('../database/db');
 const { getStorage } = require('./storage');
 const editState = require('./photoEditState');
@@ -68,11 +81,40 @@ function toRgb(data, info) {
   return rgb;
 }
 
-/** photoEditMath.renderEdit on a worker thread; `src` is handed over, not copied. */
-function renderInWorker(src, width, height, channels, params, options) {
+/** photoEditMath.renderEdit via native Rust photo-edit (plain edits) or worker thread. */
+async function renderInWorker(src, width, height, channels, params, options) {
+  const native = getNativePhotoEdit();
+  const math = require('../utils/photoEditMath');
+  const localWork = require('../utils/photoEditLocal');
+  const canUseNative = Boolean(
+    native
+    && typeof native.renderEditRgb === 'function'
+    && (channels === 3 || channels === 4)
+    && !math.hasGeometry(params)
+    && !localWork.hasRetouch(params)
+    && !(Array.isArray(params.masks) && params.masks.length > 0)
+    && (!options?.maxPixels || width * height <= options.maxPixels)
+    && (!params.filter || (options?.lut && options.lut.data && options.lut.size >= 2))
+  );
+  if (canUseNative) {
+    const srcBuf = Buffer.isBuffer(src) ? src : Buffer.from(src.buffer, src.byteOffset, src.byteLength);
+    const nativeOpts = {
+      linear: Boolean(options?.linear),
+      exposureBias: options?.exposureBias || 0,
+    };
+    if (params.filter && options?.lut) {
+      nativeOpts.lutSize = options.lut.size;
+      nativeOpts.lutData = options.lut.data instanceof Float32Array
+        ? options.lut.data
+        : Float32Array.from(options.lut.data);
+      nativeOpts.lutAmount = params.filter.amount / 100;
+    }
+    const out = await native.renderEditRgb(srcBuf, width, height, channels, params, nativeOpts);
+    return { width, height, data: out };
+  }
   const { Worker } = require('worker_threads');
   return new Promise((resolve, reject) => {
-    const worker = new Worker(require('path').join(__dirname, 'photoEditWorker.js'), {
+    const worker = new Worker(path.join(__dirname, 'photoEditWorker.js'), {
       workerData: {
         buffer: src.buffer, byteOffset: src.byteOffset, length: src.length, bits: src.BYTES_PER_ELEMENT * 8,
         width, height, channels, params, options,

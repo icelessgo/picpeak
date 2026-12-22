@@ -23,3 +23,11 @@ data
 *.db-shm
 *.sqlite
 *.sqlite3
+
+# Rust napi-rs build caches and sources (keep native/*.{c,h} for
+# `npm run build:native` and native/*/{index.js,package.json,*.node} for runtime).
+native/*/target
+native/*/src
+native/*/Cargo.toml
+native/*/Cargo.lock
+native/*/build.rs

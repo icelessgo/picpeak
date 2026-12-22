@@ -39,6 +39,19 @@
 const { db } = require('../database/db');
 const math = require('../utils/photoEditMath');
 const { encodeLut, LOOKS } = require('../utils/photoEditLooks');
+const path = require('path');
+
+let nativePhotoEdit;
+function getNativePhotoEdit() {
+  if (process.env.PICPEAK_DISABLE_NATIVE === '1') return null;
+  if (nativePhotoEdit !== undefined) return nativePhotoEdit;
+  try {
+    nativePhotoEdit = require(path.join(__dirname, '../../native/photo-edit'));
+  } catch {
+    nativePhotoEdit = null;
+  }
+  return nativePhotoEdit;
+}
 
 const BUILTINS = require('../constants/photoEditFilters.json').filters;
 const BUILTIN_BY_ID = new Map(BUILTINS.map((filter) => [filter.id, filter]));
@@ -208,6 +221,12 @@ async function filterRefusal(params) {
  */
 function parseCube(text) {
   if (typeof text !== 'string' || !text.trim()) return { error: 'The .cube file is empty' };
+  const native = getNativePhotoEdit();
+  if (native && typeof native.parseCube === 'function') {
+    const res = native.parseCube(text);
+    if (res.ok) return { title: res.title, size: res.size, values: res.values };
+    return { error: res.error };
+  }
   if (Buffer.byteLength(text, 'utf8') > MAX_CUBE_BYTES) return { error: `A .cube file may be at most ${MAX_CUBE_BYTES / 1024 / 1024} MB` };
   let title = null;
   let size = null;

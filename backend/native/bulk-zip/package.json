@@ -1,0 +1,18 @@
+{
+  "name": "bulk-zip",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.js",
+  "types": "index.d.ts",
+  "napi": {
+    "binaryName": "bulk-zip",
+    "targets": [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu"
+    ]
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "build:arm64": "napi build --platform --release --target aarch64-unknown-linux-gnu --zig"
+  }
+}

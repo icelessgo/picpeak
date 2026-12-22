@@ -49,3 +49,12 @@ backend/storage
 **/*.db-journal
 **/*.sqlite*
 frontend/dist
+
+# Rust napi-rs build caches and sources (only index.js, package.json, and
+# prebuilt *.node binaries are needed at runtime; keep backend/native/*.{c,h}
+# intact for `npm run build:native`).
+backend/native/*/target
+backend/native/*/src
+backend/native/*/Cargo.toml
+backend/native/*/Cargo.lock
+backend/native/*/build.rs

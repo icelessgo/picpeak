@@ -1,4 +1,5 @@
 const archiver = require('archiver');
+const { getNativeBulkZip, canUseNativeZipWriter, resolveLocalStorageFile } = require('../utils/bulkZip');
 const { objectsToCsv } = require('../utils/spreadsheetSafe');
 const fs = require('fs');
 const fsp = require('fs').promises;
@@ -582,7 +583,26 @@ async function buildArchive(event, lease) {
     const lutsEntry = lutRows.length ? { name: LUTS_FILE, buffer: Buffer.from(JSON.stringify(lutRows), 'utf8') } : null;
 
     let totalBytes = 0;
-    await new Promise((resolve, reject) => {
+    const nativeBulkZip = getNativeBulkZip();
+    const nativePhotoPaths = nativeBulkZip
+      ? photoEntries.map((entry) => resolveLocalStorageFile(storage, entry.key))
+      : null;
+    const canUseNative = Boolean(canUseNativeZipWriter() && nativePhotoPaths.every(Boolean));
+    if (canUseNative) {
+      const nativeEntries = [];
+      for (let i = 0; i < photoEntries.length; i += 1) {
+        nativeEntries.push({ name: dedupedNames[i], path: nativePhotoPaths[i] });
+      }
+      for (const f of feedbackEntries) {
+        nativeEntries.push({ name: f.name, data: f.buffer });
+      }
+      if (photosManifestEntry) {
+        nativeEntries.push({ name: photosManifestEntry.name, data: photosManifestEntry.buffer });
+      }
+      if (lutsEntry) nativeEntries.push({ name: lutsEntry.name, data: lutsEntry.buffer });
+      const result = await nativeBulkZip.buildZipFile(tmpArchive, nativeEntries, { level: 9, parallel: true });
+      totalBytes = result.totalBytes;
+    } else await new Promise((resolve, reject) => {
       const output = fs.createWriteStream(tmpArchive);
       const archive = archiver('zip', { zlib: { level: 9 } });
       // Bound and reclaim the storage reads, as the download builders do:

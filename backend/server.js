@@ -1596,6 +1596,7 @@ async function startServerInternal() {
 
     const listening = () => {
       logger.info(`Server running on ${LISTEN_HOST || 'all interfaces'}:${PORT}`);
+      require('./src/utils/nativeStatus').logNativeAddonStatus();
       logger.info(`Admin interface: ${process.env.ADMIN_URL || 'http://localhost:3000'}`);
       logger.info(`Frontend: ${process.env.FRONTEND_URL || 'http://localhost:3001'}`);
       // First-run banner. Print the TOKEN ITSELF only when the 0600 token file

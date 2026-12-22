@@ -19,6 +19,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const archiver = require('archiver');
+const { getNativeBulkZip, canUseNativeZipWriter, resolveLocalStorageFile, toDateMs } = require('../utils/bulkZip');
 const { db } = require('../database/db');
 const { applyPhotoVisibilityFilter, livePhotos, wherePhotoProcessed } = require('../utils/photoVisibility');
 const { resolvePhotoStorageKey, resolvePhotoFilePath } = require('./photoResolver');
@@ -438,7 +439,99 @@ class DownloadZipService {
       });
 
       // Build zip — level 0 (store only) since photos are already compressed
-      await new Promise((resolve, reject) => {
+      const nativeBulkZip = getNativeBulkZip();
+      let usedNativeZip = false;
+      const canProbeNative = Boolean(canUseNativeZipWriter() && storage.kind?.() === 'local' && !Object.prototype.hasOwnProperty.call(storage, 'get'));
+      if (canProbeNative) {
+        const nativeEntries = [];
+        const uniqueTypes = new Set(photos.map(p => p.type)).size;
+        const hasMultipleTypes = uniqueTypes > 1;
+        let fallbackToArchiver = false;
+        failBuild = () => { cancelled = true; };
+
+        for (let i = 0; i < photos.length; i += 1) {
+          if (cancelled || this.versions.get(eventId) !== version) {
+            throw new Error('Build invalidated');
+          }
+          const listed = photos[i];
+          const entryName = entryNames[i];
+          const archiveName = zipEntryPath(listed, entryName, hasMultipleTypes);
+
+          if (isGalleryPriced(event) && !isVideo(listed)) {
+            try {
+              const photoSettings = await resolveForcedWatermarkSettingsForPhoto(event, listed);
+              const preview = await renderPreviewForDownload(listed, photoSettings);
+              if (!preview) throw new Error('No sales preview of this photo');
+              nativeEntries.push({
+                name: finalName(previewDownloadName(archiveName, preview.extension)),
+                data: preview.buffer,
+                dateMs: toDateMs(await zipEntryDateFor(listed, timeZone)),
+              });
+            } catch (err) {
+              logger.warn('Skipping photo in pre-zip', { photoId: listed.id, error: err.message });
+            }
+            continue;
+          }
+
+          const photo = await photoEdits.deliveredForArchive(listed);
+          if (!photo) {
+            logger.warn('Skipping photo in pre-zip', { photoId: listed.id, error: 'its edit could not be rendered' });
+            continue;
+          }
+
+          const storageKey = resolvePhotoStorageKey(event, photo);
+          if (storageKey && storage.kind() === 'local' && !(await storage.stat(storageKey).catch(() => null))) {
+            logger.warn('Skipping photo in pre-zip', { photoId: photo.id, error: 'missing in storage' });
+            continue;
+          }
+
+          let rendered = null;
+          try {
+            rendered = await renderPhotoForDownload(event, photo, standardBox, effectiveSettings);
+          } catch (err) {
+            logger.warn('Skipping photo in pre-zip', { photoId: photo.id, error: err.message });
+            continue;
+          }
+
+          if (rendered) {
+            nativeEntries.push({
+              name: finalName(renderedDownloadType(rendered, photo, archiveName).name),
+              data: rendered,
+              dateMs: toDateMs(await zipEntryDateFor(photo, timeZone)),
+            });
+          } else if (storageKey) {
+            const localPath = resolveLocalStorageFile(storage, storageKey);
+            if (!localPath) {
+              fallbackToArchiver = true;
+              break;
+            }
+            nativeEntries.push({
+              name: finalName(archiveName),
+              path: localPath,
+              dateMs: toDateMs(await zipEntryDateFor(photo, timeZone)),
+            });
+          } else {
+            nativeEntries.push({
+              name: finalName(archiveName),
+              path: resolvePhotoFilePath(event, photo),
+              dateMs: toDateMs(await zipEntryDateFor(photo, timeZone)),
+            });
+          }
+        }
+
+        if (!fallbackToArchiver) {
+          if (cancelled || this.versions.get(eventId) !== version) {
+            throw new Error('Build invalidated');
+          }
+          await nativeBulkZip.buildZipFile(tmpPath, nativeEntries, { level: 0, store: true, skipMissing: true });
+          if (cancelled || this.versions.get(eventId) !== version) {
+            throw new Error('Build invalidated');
+          }
+          usedNativeZip = true;
+        }
+      }
+
+      if (!usedNativeZip) await new Promise((resolve, reject) => {
         output = fs.createWriteStream(tmpPath);
         const archive = archiver('zip', { zlib: { level: 0 } });
 

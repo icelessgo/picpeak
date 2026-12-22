@@ -24,6 +24,19 @@ const { detectFaces } = require('./faceClient');
 const { getThresholds } = require('./faceSettings');
 const { unpackEmbedding, normalize, dot, meetsQualityFloor } = require('./faceClustering');
 const { isResourceError } = require('./imageResourcePolicy');
+const path = require('path');
+
+let nativeFaceSearch;
+function getNativeFaceSearch() {
+  if (process.env.PICPEAK_DISABLE_NATIVE === '1') return null;
+  if (nativeFaceSearch !== undefined) return nativeFaceSearch;
+  try {
+    nativeFaceSearch = require(path.join(__dirname, '../../native/face-search'));
+  } catch {
+    nativeFaceSearch = null;
+  }
+  return nativeFaceSearch;
+}
 
 // A selfie needs no more than this for a face signature; it also bounds the
 // sidecar's work for a 50-megapixel phone photo.
@@ -141,7 +154,7 @@ async function findPhotosBySelfie({ event, accessLevel, imageBuffer }) {
       'photos.width as photo_width', 'photos.height as photo_height', 'photos.edit_applied_params');
 
   const { faceShownToGuests } = require('./faceFocalPoint');
-  const bestByPhoto = new Map();
+  const eligible = [];
   for (const row of rows) {
     // A face an applied edit's crop (nearly) removed is not in the picture
     // the guest sees, as in the people strip.
@@ -152,6 +165,28 @@ async function findPhotosBySelfie({ event, accessLevel, imageBuffer }) {
     // that person. Such a face is not a candidate, the same rule clustering
     // applies before it assigns a face to anyone.
     if (row.person_id == null && !meetsQualityFloor(row, thresholds)) continue;
+    eligible.push(row);
+  }
+
+  const native = eligible.length >= 64 ? getNativeFaceSearch() : null;
+  if (native && typeof native.scoreEmbeddingBuffers === 'function') {
+    const photoIdsArr = new Float64Array(eligible.length);
+    const embArr = new Array(eligible.length);
+    let allBuffers = true;
+    for (let i = 0; i < eligible.length; i++) {
+      const emb = eligible[i].embedding;
+      if (!Buffer.isBuffer(emb)) { allBuffers = false; break; }
+      photoIdsArr[i] = Number(eligible[i].photo_id);
+      embArr[i] = emb;
+    }
+    if (allBuffers) {
+      const scored = native.scoreEmbeddingBuffers(probe, photoIdsArr, embArr, threshold);
+      return { faceFound: true, photoIds: scored.map((m) => m.photoId) };
+    }
+  }
+
+  const bestByPhoto = new Map();
+  for (const row of eligible) {
     const vec = unpackEmbedding(row.embedding);
     if (!vec || vec.length !== probe.length) continue;
     const score = dot(probe, vec);

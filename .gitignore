@@ -32,6 +32,7 @@ logs/*
 build/
 backend/bin/media-process-guard
 backend/bin/local-process-lease.node
+backend/native/*/target/
 dist/
 *.log
 

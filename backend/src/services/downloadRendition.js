@@ -28,6 +28,12 @@ const fs = require('fs');
 const { isPresentationRenditionKey } = require('./galleryAssetPolicy');
 const { resolvePhotoContentType } = require('../utils/photoContentType');
 const { sniffImageType, ALLOWED_IMAGE_TYPES } = require('../utils/fileSecurityUtils');
+const {
+  getNativeMediaPipeline,
+  normalizeFormat,
+  canUseNativeResize,
+  canUseNativeWatermark,
+} = require('../utils/mediaPipeline');
 
 /** Videos have no resize path — they always ship as stored. */
 function isVideo(photo) {
@@ -79,13 +85,61 @@ async function capToBox(localPath, box, sourceName) {
 }
 
 /**
+ * Fused single-decode resize + logo watermark via `media-pipeline` for callers
+ * that explicitly opt out of `keepMetadata` (the native Rust pipeline strips
+ * EXIF/XMP/IPTC, so it MUST NEVER run when `keepMetadata` is true — issue #1649).
+ */
+async function tryFusedResizeAndWatermark(localPath, box, watermarkSettings) {
+  const native = getNativeMediaPipeline();
+  if (!native) return null;
+  if (!watermarkSettings || !watermarkSettings.enabled) return null;
+  if (watermarkSettings.tiled || !watermarkSettings.logoPath) return null;
+  try {
+    const metadata = await sharp(localPath, { failOn: 'none' }).metadata();
+    if (metadata.hasProfile || (metadata.pages && metadata.pages > 1)) return null;
+    const format = normalizeFormat(metadata.format);
+    if (!format) return null;
+    const outFormat = format === 'png' || format === 'webp' ? format : 'jpeg';
+    const tierSpec = {
+      width: box.width,
+      height: box.height,
+      fit: 'inside',
+      withoutEnlargement: true,
+      format: outFormat,
+      quality: 90,
+      watermark: true,
+    };
+    if (
+      !canUseNativeResize(metadata, tierSpec)
+      || !canUseNativeWatermark(metadata, watermarkSettings, { keepMetadata: false, hasStandIn: false })
+    ) {
+      return null;
+    }
+    const res = await native.processImage(localPath, {
+      tiers: [tierSpec],
+      watermark: {
+        logoPath: watermarkSettings.logoPath,
+        position: watermarkSettings.position || 'bottom-right',
+        opacity: Math.max(0, Math.min(100, Number(watermarkSettings.opacity ?? 50))),
+        size: Math.max(1, Math.min(100, Number(watermarkSettings.size ?? 15))),
+      },
+    });
+    const buf = res.tiers?.[0]?.data;
+    return buf && buf.length > 0 ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * @param {object}  event
  * @param {object}  photo
  * @param {object?} box                {width,height} or null for original size
  * @param {object?} watermarkSettings  effective settings, or null to skip
+ * @param {object?} options            { keepMetadata = true }
  * @returns {Promise<Buffer|null>}     null = serve the stored bytes unchanged
  */
-async function renderPhotoForDownload(event, photo, box, watermarkSettings) {
+async function renderPhotoForDownload(event, photo, box, watermarkSettings, options = {}) {
   // A video ships as stored: neither the cap nor the image watermark applies,
   // and the fail-closed mark would refuse every video of a watermarked gallery.
   if (isVideo(photo)) return null;
@@ -93,13 +147,17 @@ async function renderPhotoForDownload(event, photo, box, watermarkSettings) {
   const wantsWatermark = !!(watermarkSettings && watermarkSettings.enabled);
   if (!wantsResize && !wantsWatermark) return null;
 
+  // Guest downloads preserve EXIF/XMP/IPTC by default (issue #1649), keeping
+  // `keepMetadata: true` strictly on sharp. Only callers that explicitly pass
+  // `{ keepMetadata: false }` can use the stripped native fused path.
+  const keepMetadata = options.keepMetadata !== false;
   const storageKey = resolvePhotoStorageKey(event, photo);
 
   const sourceName = photo.original_filename || photo.filename;
   // failClosed: a mark that cannot be applied refuses the download. The
   // caller skips the photo or answers 500; the clean original never goes out
   // in its place.
-  const mark = (input) => watermarkService.applyWatermark(input, watermarkSettings, { keepMetadata: true, failClosed: true });
+  const mark = (input) => watermarkService.applyWatermark(input, watermarkSettings, { keepMetadata, failClosed: true });
 
   const render = async (localPath) => {
     if (!wantsResize) {
@@ -120,6 +178,10 @@ async function renderPhotoForDownload(event, photo, box, watermarkSettings) {
       // keepMetadata: a download carries the photo's EXIF/XMP/IPTC (issue
       // 1649); the gallery-view rendition the same function makes does not.
       return mark(localPath);
+    }
+    if (wantsWatermark && !keepMetadata && !isRawFilename(sourceName)) {
+      const fused = await tryFusedResizeAndWatermark(localPath, box, watermarkSettings);
+      if (fused) return fused;
     }
     const buffer = await capToBox(localPath, box, sourceName);
     return wantsWatermark ? mark(buffer) : buffer;

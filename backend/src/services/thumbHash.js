@@ -35,17 +35,19 @@
 
 const sharp = require('./isolatedSharp');
 const logger = require('../utils/logger');
+const { getNativeMediaPipeline } = require('../utils/mediaPipeline');
 
 // The encoder is quadratic in the pixel count and gains nothing past this.
 const MAX_SIDE = 100;
 
 /**
+ * Pure-JS reference ThumbHash encoder (fallback when native is disabled or unavailable).
  * @param {number} w Width, at most 100.
  * @param {number} h Height, at most 100.
  * @param {Uint8Array} rgba w*h*4 bytes, row by row, not premultiplied.
  * @returns {Uint8Array} The ThumbHash.
  */
-function rgbaToThumbHash(w, h, rgba) {
+function rgbaToThumbHashJs(w, h, rgba) {
   if (w > MAX_SIDE || h > MAX_SIDE) throw new Error(`${w}x${h} doesn't fit in ${MAX_SIDE}x${MAX_SIDE}`);
   const { PI, round, max, cos, abs } = Math;
 
@@ -132,6 +134,33 @@ function rgbaToThumbHash(w, h, rgba) {
 }
 
 /**
+ * @param {number} w Width, at most 100.
+ * @param {number} h Height, at most 100.
+ * @param {Uint8Array} rgba w*h*4 bytes, row by row, not premultiplied.
+ * @returns {Uint8Array} The ThumbHash.
+ */
+const originalMathRound = Math.round;
+
+function rgbaToThumbHash(w, h, rgba) {
+  const native = Math.round === originalMathRound ? getNativeMediaPipeline() : null;
+  if (native && typeof native.rgbaToThumbHash === 'function') {
+    try {
+      const buf = Buffer.isBuffer(rgba)
+        ? rgba
+        : Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+      const out = native.rgbaToThumbHash(w, h, buf);
+      return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+    } catch (error) {
+      if (w > MAX_SIDE || h > MAX_SIDE) {
+        throw new Error(`${w}x${h} doesn't fit in ${MAX_SIDE}x${MAX_SIDE}`);
+      }
+      logger.debug(`Native rgbaToThumbHash failed, falling back to JS: ${error.message}`);
+    }
+  }
+  return rgbaToThumbHashJs(w, h, rgba);
+}
+
+/**
  * The base64 ThumbHash of an image, or null.
  *
  * `input` is the thumbnail that was just generated: its buffer, or the path
@@ -143,6 +172,20 @@ function rgbaToThumbHash(w, h, rgba) {
  * @returns {Promise<string|null>}
  */
 async function computeThumbHash(input) {
+  const native = getNativeMediaPipeline();
+  if (native) {
+    try {
+      if (Buffer.isBuffer(input) && typeof native.computeThumbHashFromBuffer === 'function') {
+        const hash = native.computeThumbHashFromBuffer(input);
+        if (hash) return hash;
+      } else if (typeof input === 'string' && typeof native.computeThumbHashFromFile === 'function') {
+        const hash = await native.computeThumbHashFromFile(input);
+        if (hash) return hash;
+      }
+    } catch (error) {
+      logger.debug(`Native thumbHash failed, falling back to sharp: ${error.message}`);
+    }
+  }
   try {
     const { data, info } = await sharp(input, { failOn: 'none' })
       .resize(MAX_SIDE, MAX_SIDE, { fit: 'inside', withoutEnlargement: true })

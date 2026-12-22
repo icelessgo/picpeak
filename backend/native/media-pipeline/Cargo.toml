@@ -1,0 +1,27 @@
+[package]
+name = "media-pipeline"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fast_image_resize = "6.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image-webp = "0.2"
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+napi = { version = "3", default-features = false, features = ["napi4"] }
+napi-derive = "3"
+rayon = "1"
+zune-core = "0.5"
+zune-jpeg = "0.5"
+
+[build-dependencies]
+napi-build = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

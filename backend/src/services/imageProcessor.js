@@ -1,6 +1,7 @@
 const sharp = require('./isolatedSharp');
+const { getNativeMediaPipeline, canUseNativeResize, normalizeFormat } = require('../utils/mediaPipeline');
 const { isResourceError, isTransient } = require('./imageResourcePolicy');
-const { parseExif } = require('./photoExif');
+const { parseExif, getNativePhotoExif } = require('./photoExif');
 const path = require('path');
 const fsp = require('fs').promises;
 const os = require('os');
@@ -1019,6 +1020,8 @@ async function generateThumbnail(imagePath, options = {}) {
     // first and the resize below then only scales it (as generateHeroImage
     // does). No point — every photo from before 348 — keeps the centre crop,
     // byte for byte. Oriented dimensions: .rotate() above runs first.
+    // Precompute focal window early so the native media-pipeline fast path
+    // only runs when crop/ICC/format semantics match byte-for-byte.
     let focal = options.focal;
     if (focal === undefined && options.meta) {
       focal = await detectFocalPoint(imagePath, { interactive: options.interactive });
@@ -1030,33 +1033,62 @@ async function generateThumbnail(imagePath, options = {}) {
     const focalWindow = settings.fit === 'cover'
       ? focalCoverWindow(orientedWidth, orientedHeight, boxWidth, boxHeight, focal)
       : null;
-    if (focalWindow) sharpInstance = sharpInstance.extract(focalWindow);
-    sharpInstance = sharpInstance.resize(boxWidth, boxHeight, {
-      withoutEnlargement: true,
-      fit: settings.fit,
-      position: 'center'
-    });
 
-    if (settings.format === 'jpeg') {
-      sharpInstance = sharpInstance.jpeg({
-        quality: settings.quality,
-        progressive: true,
-        mozjpeg: true
-      });
-    } else if (settings.format === 'png') {
-      sharpInstance = sharpInstance.png({
-        quality: settings.quality,
-        compressionLevel: 9,
-        progressive: true
-      });
-    } else if (settings.format === 'webp') {
-      sharpInstance = sharpInstance.webp({
-        quality: settings.quality,
-        effort: 4
-      });
+    let buffer = null;
+    let nativeThumbHash = null;
+    if (canUseNativeResize(metadata, settings, { focalWindow })) {
+      try {
+        const nativeRes = await getNativeMediaPipeline().processImage(imagePath, {
+          tiers: [{
+            width: boxWidth,
+            height: boxHeight,
+            fit: settings.fit,
+            withoutEnlargement: true,
+            format: normalizeFormat(settings.format),
+            quality: Math.max(1, Math.min(100, settings.quality || DEFAULT_THUMBNAIL_QUALITY)),
+          }],
+          includeThumbHash: Boolean(options.meta),
+        });
+        buffer = nativeRes.tiers?.[0]?.data || null;
+        if (buffer && buffer.length > 0 && nativeRes.thumbHash) {
+          nativeThumbHash = nativeRes.thumbHash;
+        }
+      } catch (nativeErr) {
+        logger.debug(`Native media-pipeline thumbnail failed for ${sourceBasename}, falling back to sharp: ${nativeErr.message}`);
+        buffer = null;
+        nativeThumbHash = null;
+      }
     }
 
-    const buffer = await sharpInstance.toBuffer();
+    if (!buffer) {
+      if (focalWindow) sharpInstance = sharpInstance.extract(focalWindow);
+      sharpInstance = sharpInstance.resize(boxWidth, boxHeight, {
+        withoutEnlargement: true,
+        fit: settings.fit,
+        position: 'center'
+      });
+
+      if (settings.format === 'jpeg') {
+        sharpInstance = sharpInstance.jpeg({
+          quality: settings.quality,
+          progressive: true,
+          mozjpeg: true
+        });
+      } else if (settings.format === 'png') {
+        sharpInstance = sharpInstance.png({
+          quality: settings.quality,
+          compressionLevel: 9,
+          progressive: true
+        });
+      } else if (settings.format === 'webp') {
+        sharpInstance = sharpInstance.webp({
+          quality: settings.quality,
+          effort: 4
+        });
+      }
+
+      buffer = await sharpInstance.toBuffer();
+    }
     if (!buffer || buffer.length === 0) {
       throw new Error('Generated thumbnail is empty');
     }
@@ -1065,8 +1097,11 @@ async function generateThumbnail(imagePath, options = {}) {
     if (options.stillCurrent && !(await options.stillCurrent())) return null;
 
     await publishDerivative(() => storage.put(thumbnailRelKey, buffer, { contentType: contentTypeFor(settings.format) }), thumbnailRelKey);
-    // Tile placeholder (issue 1733): for a caller that writes the photo row.
-    if (options.meta) options.meta.thumbHash = await require('./thumbHash').computeThumbHash(buffer);
+    // Tile placeholder (issue 1733): reuse the fused native ThumbHash when available
+    // so we skip an extra sharp decode of the thumbnail buffer.
+    if (options.meta) {
+      options.meta.thumbHash = nativeThumbHash || await require('./thumbHash').computeThumbHash(buffer);
+    }
 
     return thumbnailRelKey;
   } catch (error) {
@@ -2838,6 +2873,17 @@ function exifWallClock(raw, offset) {
  * not be read at all, like photoExif.extractPhotoExif. Never throws.
  */
 async function extractCapture(imagePath) {
+  const native = typeof getNativePhotoExif === 'function' ? getNativePhotoExif() : null;
+  if (native && typeof native.extractIngestMetadata === 'function') {
+    try {
+      const meta = await native.extractIngestMetadata(imagePath);
+      if (!meta) return null;
+      const { captureFromRaw } = require('../utils/ingestMetadata');
+      return captureFromRaw(meta.capture, { reviveExifDate, exifWallClock });
+    } catch (error) {
+      logger.debug(`Native extractCapture failed for ${path.basename(imagePath)}, falling back:`, error.message);
+    }
+  }
   let exif;
   try {
     // Raw values: the revived Date has already lost the camera digits.
@@ -2996,6 +3042,67 @@ async function resizeToBox(inputBuffer, box, options = {}) {
   }
 }
 
+/**
+ * Decode once and generate multiple responsive thumbnail tiers via the native
+ * Rust `media-pipeline` crate when available and compatible, falling back to
+ * `generateThumbnail` per width for ICC-tagged, animated, RAW, HEIF, or
+ * focal-cropped sources (or when native is disabled/unavailable).
+ */
+async function generateThumbnailTiers(imagePath, widths = THUMBNAIL_WIDTHS, options = {}) {
+  const uniqueWidths = [...new Set(widths.filter((w) => Number.isInteger(w) && w > 0))];
+  if (!uniqueWidths.length) return [];
+  const storage = getStorage();
+  const sourceBasename = path.basename(imagePath);
+  const outputBasename = options.outputBasename || sourceBasename;
+  const settings = options.settings || await getThumbnailSettings();
+  const canonicalWidth = settings.width || DEFAULT_THUMBNAIL_WIDTH;
+  const tierKey = (w) => path.posix.join('thumbnails', `thumb_${w !== canonicalWidth ? `w${w}_` : ''}${outputBasename}`);
+
+  const native = getNativeMediaPipeline();
+  if (native && !options.focal && settings.fit === 'inside') {
+    try {
+      const metadata = await sharp(imagePath, { interactive: options.interactive }).metadata();
+      if (canUseNativeResize(metadata, settings, { focalWindow: null })) {
+        const tiers = uniqueWidths.map((w) => ({
+          width: w,
+          height: Math.round(w * (settings.height / canonicalWidth)),
+          fit: settings.fit,
+          withoutEnlargement: true,
+          format: normalizeFormat(settings.format),
+          quality: Math.max(1, Math.min(100, settings.quality || DEFAULT_THUMBNAIL_QUALITY)),
+        }));
+        const res = await native.processImage(imagePath, {
+          tiers,
+          includeThumbHash: Boolean(options.meta),
+        });
+        const keys = [];
+        for (let i = 0; i < uniqueWidths.length; i += 1) {
+          const buf = res.tiers?.[i]?.data;
+          if (!buf || buf.length === 0) throw new Error(`Empty native thumbnail tier for width ${uniqueWidths[i]}`);
+          const relKey = tierKey(uniqueWidths[i]);
+          if (options.stillCurrent && !(await options.stillCurrent())) return keys;
+          await publishDerivative(() => storage.put(relKey, buf, { contentType: contentTypeFor(settings.format) }), relKey);
+          keys.push(relKey);
+        }
+        if (options.meta) {
+          options.meta.thumbHash = res.thumbHash
+            || (res.tiers?.[0]?.data ? await require('./thumbHash').computeThumbHash(res.tiers[0].data) : null);
+        }
+        return keys;
+      }
+    } catch (nativeErr) {
+      logger.debug(`Native media-pipeline multi-tier failed for ${sourceBasename}, falling back to sharp: ${nativeErr.message}`);
+    }
+  }
+
+  const keys = [];
+  for (const width of uniqueWidths) {
+    const height = Math.round(width * (settings.height / canonicalWidth));
+    keys.push(await generateThumbnail(imagePath, { ...options, width, height, settings }));
+  }
+  return keys;
+}
+
 module.exports = {
   getThumbnailSettings,
   orientedDimensions,
@@ -3013,6 +3120,7 @@ module.exports = {
   resizeToBox,
   RESIZE_PRESERVES_FORMAT,
   generateThumbnail,
+  generateThumbnailTiers,
   detectFocalPoint,
   isThumbnailValid: isRenditionValid,
   ensureThumbnail,
@@ -3033,6 +3141,8 @@ module.exports = {
   ensurePreviewImage,
   extractCaptureDate,
   extractCapture,
+  reviveExifDate,
+  exifWallClock,
   captureWallColumn,
   withLocalCopy,
   isLocalCopyPath,

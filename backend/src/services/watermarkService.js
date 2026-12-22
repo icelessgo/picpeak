@@ -1,4 +1,5 @@
 const sharp = require('./isolatedSharp');
+const { getNativeMediaPipeline, canUseNativeWatermark } = require('../utils/mediaPipeline');
 const { isResourceError } = require('./imageResourcePolicy');
 const { orientedDimensions, heifStandIn, isLocalCopyPath } = require('./imageProcessor');
 const path = require('path');
@@ -296,6 +297,35 @@ class WatermarkService {
       const rawMetadata = await sharp(source).metadata();
       const oriented = orientedDimensions(rawMetadata);
       const metadata = { ...rawMetadata, width: oriented.width, height: oriented.height };
+
+      if (canUseNativeWatermark(rawMetadata, settings, { keepMetadata, hasStandIn: Boolean(standIn) })) {
+        try {
+          const nativeOpts = {
+            tiers: [],
+            watermark: {
+              logoPath: settings.logoPath,
+              position: settings.position || 'bottom-right',
+              opacity: Math.max(0, Math.min(100, Number(settings.opacity ?? 50))),
+              size: Math.max(1, Math.min(100, Number(settings.size ?? 15))),
+            },
+            includeWatermarkedOriginal: true,
+            originalQuality: rawMetadata.format === 'webp' ? 95 : 100,
+          };
+          const nativeRes = isBuffer
+            ? await getNativeMediaPipeline().processImageBuffer(source, nativeOpts)
+            : await getNativeMediaPipeline().processImage(source, nativeOpts);
+          const nativeBuf = nativeRes.watermarked?.data;
+          if (nativeBuf && nativeBuf.length > 0) {
+            if (cacheKey) {
+              this._cacheSet(cacheKey, nativeBuf);
+              this.cleanCache();
+            }
+            return nativeBuf;
+          }
+        } catch (nativeErr) {
+          logger.debug(`Native media-pipeline watermark failed, falling back to sharp: ${nativeErr.message}`);
+        }
+      }
 
       let watermarkBuffer;
       let watermarkMetadata;

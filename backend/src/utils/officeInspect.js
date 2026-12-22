@@ -37,6 +37,18 @@ const fs = require('fs');
 const path = require('path');
 const StreamZip = require('node-stream-zip');
 
+let nativeOfficeInspect;
+function getNativeOfficeInspect() {
+  if (process.env.PICPEAK_DISABLE_NATIVE === '1') return null;
+  if (nativeOfficeInspect !== undefined) return nativeOfficeInspect;
+  try {
+    nativeOfficeInspect = require(path.join(__dirname, '../../native/office-inspect'));
+  } catch {
+    nativeOfficeInspect = null;
+  }
+  return nativeOfficeInspect;
+}
+
 const DEFAULTS = {
   maxEntries: 2000,
   maxExpandedBytes: 200 * 1024 * 1024,
@@ -392,6 +404,17 @@ async function readFirstEntry(file) {
  * @param {'docx'|'xlsx'|'odt'|'ods'} format
  */
 async function inspectOffice(file, format, limits = {}) {
+  const native = getNativeOfficeInspect();
+  if (native && typeof native.inspectOfficeFile === 'function' && (Object.prototype.hasOwnProperty.call(OOXML_MAIN, format) || Object.prototype.hasOwnProperty.call(ODF_MIMETYPE, format))) {
+    const res = await native.inspectOfficeFile(file, format, {
+      maxEntries: limits.maxEntries ?? DEFAULTS.maxEntries,
+      maxExpandedBytes: limits.maxExpandedBytes ?? DEFAULTS.maxExpandedBytes,
+      maxPartBytes: limits.maxPartBytes ?? DEFAULTS.maxPartBytes,
+      maxWordPartBytes: limits.maxWordPartBytes ?? DEFAULTS.maxWordPartBytes,
+    });
+    if (res.ok) return { entries: res.entries, expandedBytes: res.expandedBytes };
+    throw new InspectError(res.message, res.code);
+  }
   const lim = { ...DEFAULTS, ...limits };
   if (!OOXML_MAIN[format] && !ODF_MIMETYPE[format]) throw notValid('Unsupported format');
   const first = await readFirstEntry(file);
