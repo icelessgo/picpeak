@@ -4,24 +4,16 @@ const vm = require('vm');
 const { scoreEmbeddingRows } = require('../../src/services/faceSearch');
 const { packEmbedding, unpackEmbedding, dot, normalize } = require('../../src/services/faceClustering');
 
-function packLE(values) {
-  const buf = Buffer.alloc(values.length * 4);
-  for (let i = 0; i < values.length; i++) {
-    buf.writeFloatLE(values[i], i * 4);
-  }
-  return buf;
-}
-
 describe('faceSearch.scoreEmbeddingRows', () => {
   test('filters by threshold, deduplicates by best photo score, and sorts with deterministic tie-breaking', () => {
     const probe = new Float32Array([1, 0]);
     const rows = [
-      { photo_id: 10, embedding: packLE([0.25, 0]) }, // below threshold
-      { photo_id: 20, embedding: packLE([0.8, 0]) },
-      { photo_id: 10, embedding: packLE([0.9, 0]) }, // beats 0.25
-      { photo_id: 5, embedding: packLE([0.8, 0]) }, // ties 20, lower photo_id first
-      { photo_id: 30, embedding: packLE([0.5, 0]) }, // exact threshold
-      { photo_id: 20, embedding: packLE([0.75, 0]) }, // worse than 0.8
+      { photo_id: 10, embedding: packEmbedding([0.25, 0]) }, // below threshold
+      { photo_id: 20, embedding: packEmbedding([0.8, 0]) },
+      { photo_id: 10, embedding: packEmbedding([0.9, 0]) }, // beats 0.25
+      { photo_id: 5, embedding: packEmbedding([0.8, 0]) }, // ties 20, lower photo_id first
+      { photo_id: 30, embedding: packEmbedding([0.5, 0]) }, // exact threshold
+      { photo_id: 20, embedding: packEmbedding([0.75, 0]) }, // worse than 0.8
     ];
 
     expect(scoreEmbeddingRows(probe, rows, 0.5)).toEqual([10, 5, 20, 30]);
@@ -47,7 +39,7 @@ describe('faceSearch.scoreEmbeddingRows', () => {
 
   test('supports SQLite Uint8Array, ArrayBuffer, and cross-realm Uint8Array', () => {
     const probe = new Float32Array([1, 0, 0, 0]);
-    const matchBuf = packLE([0.9, 0, 0, 0]);
+    const matchBuf = packEmbedding([0.9, 0, 0, 0]);
     const u8 = new Uint8Array(matchBuf.buffer.slice(matchBuf.byteOffset, matchBuf.byteOffset + matchBuf.byteLength));
     const ab = matchBuf.buffer.slice(matchBuf.byteOffset, matchBuf.byteOffset + matchBuf.byteLength);
     const crossRealm = vm.runInNewContext('new Uint8Array(bytes)', { bytes: Array.from(matchBuf) });
@@ -69,12 +61,12 @@ describe('faceSearch.scoreEmbeddingRows', () => {
       { photo_id: 1, embedding: null },
       { photo_id: 2, embedding: undefined },
       { photo_id: 3, embedding: Buffer.from([1, 2, 3]) },
-      { photo_id: 4, embedding: packLE([0.9]) },
-      { photo_id: 5, embedding: packLE([0.9, 0, 0]) },
-      { photo_id: 6, embedding: packLE([NaN, 0]) },
-      { photo_id: 7, embedding: packLE([-Infinity, 0]) },
-      { photo_id: 8, embedding: packLE([Infinity, 0]) },
-      { photo_id: 9, embedding: packLE([Infinity, 0]) },
+      { photo_id: 4, embedding: packEmbedding([0.9]) },
+      { photo_id: 5, embedding: packEmbedding([0.9, 0, 0]) },
+      { photo_id: 6, embedding: packEmbedding([NaN, 0]) },
+      { photo_id: 7, embedding: packEmbedding([-Infinity, 0]) },
+      { photo_id: 8, embedding: packEmbedding([Infinity, 0]) },
+      { photo_id: 9, embedding: packEmbedding([Infinity, 0]) },
       { photo_id: 10, embedding: '@@@@\x00\x00\x00\x00' },
       { photo_id: 11, embedding: 12345 },
       { photo_id: 12, embedding: {} },
@@ -85,25 +77,24 @@ describe('faceSearch.scoreEmbeddingRows', () => {
     expect(scoreEmbeddingRows(probe, rows, -Infinity)).toEqual([8, 9]);
   });
 
-  test('canonicalizes -0 photo_id to +0 and maintains strict weak ordering with NaN photo_id', () => {
+  test('canonicalizes -0 photo_id to +0 and skips non-finite photo_id values', () => {
     const probe = new Float32Array([1, 0]);
-    const negZeroOnly = scoreEmbeddingRows(probe, [{ photo_id: -0, embedding: packLE([0.8, 0]) }], 0.5);
+    const negZeroOnly = scoreEmbeddingRows(probe, [{ photo_id: -0, embedding: packEmbedding([0.8, 0]) }], 0.5);
     expect(negZeroOnly.length).toBe(1);
     expect(Object.is(negZeroOnly[0], 0)).toBe(true);
 
-    const tiedWithNaN = scoreEmbeddingRows(probe, [
-      { photo_id: 20, embedding: packLE([0.8, 0]) },
-      { photo_id: 'not-a-number', embedding: packLE([0.8, 0]) },
-      { photo_id: 5, embedding: packLE([0.8, 0]) },
+    const withNonFiniteIds = scoreEmbeddingRows(probe, [
+      { photo_id: 20, embedding: packEmbedding([0.8, 0]) },
+      { photo_id: 'not-a-number', embedding: packEmbedding([0.8, 0]) },
+      { photo_id: Infinity, embedding: packEmbedding([0.8, 0]) },
+      { photo_id: 5, embedding: packEmbedding([0.8, 0]) },
     ], 0.5);
-    expect(tiedWithNaN[0]).toBe(5);
-    expect(tiedWithNaN[1]).toBe(20);
-    expect(Number.isNaN(tiedWithNaN[2])).toBe(true);
+    expect(withNonFiniteIds).toEqual([5, 20]);
   });
 
   test('returns empty array for invalid probe, rows, or threshold', () => {
     const probe = new Float32Array([1, 0]);
-    const rows = [{ photo_id: 1, embedding: packLE([1, 0]) }];
+    const rows = [{ photo_id: 1, embedding: packEmbedding([1, 0]) }];
 
     expect(scoreEmbeddingRows(new Float32Array(0), rows, 0.5)).toEqual([]);
     expect(scoreEmbeddingRows(null, rows, 0.5)).toEqual([]);
@@ -154,24 +145,32 @@ describe('faceClustering vector helpers', () => {
     expect(normalize(empty)).toBe(empty);
   });
 
-  test('unpackEmbedding copies safely without aliasing and rejects malformed types', () => {
+  test('unpackEmbedding copies into exact-sized Float32Array without slab pinning or aliasing', () => {
     const vec = new Float32Array([1.5, -2.25, 0.5, 4.0]);
-    const packed = packEmbedding(vec);
+    const packed = Buffer.from(packEmbedding(vec)); // pooled 8 KiB slab
 
-    expect(Array.from(unpackEmbedding(packed))).toEqual(Array.from(vec));
+    const unpackedBuf = unpackEmbedding(packed);
+    expect(Array.from(unpackedBuf)).toEqual(Array.from(vec));
+    expect(unpackedBuf.buffer.byteLength).toBe(vec.byteLength);
+    packed.fill(0);
+    expect(Array.from(unpackedBuf)).toEqual(Array.from(vec));
 
-    const u8 = new Uint8Array(packed.buffer.slice(packed.byteOffset, packed.byteOffset + packed.byteLength));
+    const freshPacked = packEmbedding(vec);
+    const u8 = new Uint8Array(freshPacked.buffer.slice(freshPacked.byteOffset, freshPacked.byteOffset + freshPacked.byteLength));
     const unpackedU8 = unpackEmbedding(u8);
     expect(Array.from(unpackedU8)).toEqual(Array.from(vec));
+    expect(unpackedU8.buffer.byteLength).toBe(vec.byteLength);
+    u8.fill(0);
+    expect(Array.from(unpackedU8)).toEqual(Array.from(vec));
 
-    // ArrayBuffer must be copied, not aliased
-    const ab = packed.buffer.slice(packed.byteOffset, packed.byteOffset + packed.byteLength);
+    const ab = freshPacked.buffer.slice(freshPacked.byteOffset, freshPacked.byteOffset + freshPacked.byteLength);
     const unpackedAb = unpackEmbedding(ab);
     expect(Array.from(unpackedAb)).toEqual(Array.from(vec));
+    expect(unpackedAb.buffer.byteLength).toBe(vec.byteLength);
     new Uint8Array(ab).fill(0);
     expect(Array.from(unpackedAb)).toEqual(Array.from(vec));
 
-    const padded = Buffer.concat([Buffer.from([0xFF]), packed]);
+    const padded = Buffer.concat([Buffer.from([0xFF]), freshPacked]);
     const unaligned = padded.subarray(1);
     expect(Array.from(unpackEmbedding(unaligned))).toEqual(Array.from(vec));
 

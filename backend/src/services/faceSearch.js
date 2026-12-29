@@ -18,7 +18,6 @@
  * person the photographer hid from guests or dismissed are left out.
  */
 
-const os = require('os');
 const { types } = require('util');
 const sharp = require('./isolatedSharp');
 const { db } = require('../database/db');
@@ -28,7 +27,6 @@ const { normalize, dot, meetsQualityFloor } = require('./faceClustering');
 const { isResourceError } = require('./imageResourcePolicy');
 
 const FLOAT_BYTES = 4;
-const IS_LITTLE_ENDIAN = os.endianness() === 'LE';
 
 // A selfie needs no more than this for a face signature; it also bounds the
 // sidecar's work for a 50-megapixel phone photo.
@@ -110,10 +108,10 @@ function largestFace(faces) {
  * each matching photo's highest cosine similarity >= threshold, ordered best
  * match first (with ascending photoId tie-breaking).
  *
- * Uses a zero-copy Float32Array view for 4-byte-aligned little-endian
- * Buffer/Uint8Array embeddings, falling back to a single reused scratch buffer
- * for unaligned offsets or big-endian hosts. Views are never retained past the
- * dot product, so pooled driver slabs are never pinned.
+ * Uses a zero-copy Float32Array view for 4-byte-aligned Buffer/Uint8Array
+ * embeddings, falling back to a single reused scratch buffer for unaligned
+ * offsets. Views are never retained past the dot product, so pooled driver
+ * slabs are never pinned.
  */
 function scoreEmbeddingRows(probe, rows, threshold) {
   if (!probe || !Number.isInteger(probe.length) || probe.length <= 0) return [];
@@ -143,25 +141,21 @@ function scoreEmbeddingRows(probe, rows, threshold) {
     if (bytes.byteLength !== expectedBytes) continue;
 
     let vec;
-    if (IS_LITTLE_ENDIAN && (bytes.byteOffset & 3) === 0) {
+    if ((bytes.byteOffset & 3) === 0) {
       vec = new Float32Array(bytes.buffer, bytes.byteOffset, dim);
-    } else if (IS_LITTLE_ENDIAN) {
+    } else {
       if (!scratchBytes) {
         scratchBytes = new Uint8Array(expectedBytes);
         scratchFloats = new Float32Array(scratchBytes.buffer);
       }
       scratchBytes.set(bytes);
       vec = scratchFloats;
-    } else {
-      if (!scratchFloats) scratchFloats = new Float32Array(dim);
-      const dv = new DataView(bytes.buffer, bytes.byteOffset, expectedBytes);
-      for (let j = 0; j < dim; j++) scratchFloats[j] = dv.getFloat32(j * FLOAT_BYTES, true);
-      vec = scratchFloats;
     }
 
     const score = dot(probe, vec);
     if (!(score >= threshold) || score === -Infinity) continue;
     const photoId = Number(row.photo_id);
+    if (!Number.isFinite(photoId)) continue;
     const prev = bestByPhoto.get(photoId);
     if (prev === undefined || score > prev) bestByPhoto.set(photoId, score);
   }
@@ -169,10 +163,7 @@ function scoreEmbeddingRows(probe, rows, threshold) {
   return [...bestByPhoto.entries()]
     .sort((a, b) => {
       if (b[1] !== a[1]) return b[1] > a[1] ? 1 : -1;
-      const aNaN = Number.isNaN(a[0]);
-      const bNaN = Number.isNaN(b[0]);
-      if (aNaN || bNaN) return aNaN && bNaN ? 0 : (aNaN ? 1 : -1);
-      return a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0);
+      return a[0] - b[0];
     })
     .map(([photoId]) => photoId);
 }

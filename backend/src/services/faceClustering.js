@@ -23,14 +23,12 @@
  * that true.
  */
 
-const os = require('os');
 const { types } = require('util');
 const { db } = require('../database/db');
 const logger = require('../utils/logger');
 const { getThresholds } = require('./faceSettings');
 
 const FLOAT_BYTES = 4;
-const IS_LITTLE_ENDIAN = os.endianness() === 'LE';
 
 // -- serialization -----------------------------------------------------------
 
@@ -59,23 +57,11 @@ function unpackEmbedding(buf) {
     return null;
   }
   if (bytes.byteLength % FLOAT_BYTES !== 0) return null;
-  const dim = bytes.byteLength / FLOAT_BYTES;
-  if (!IS_LITTLE_ENDIAN) {
-    const out = new Float32Array(dim);
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    for (let i = 0; i < dim; i++) out[i] = dv.getFloat32(i * FLOAT_BYTES, true);
-    return out;
-  }
-  // Copy rather than aliasing: a Buffer from the driver may be a view into a
-  // larger pooled allocation, and Float32Array over an unaligned offset
-  // throws. Buffer.from(Uint8Array) always copies (unlike Buffer.from(ArrayBuffer)).
-  const copy = Buffer.from(bytes);
-  if ((copy.byteOffset & 3) !== 0) {
-    const out = new Float32Array(dim);
-    new Uint8Array(out.buffer).set(copy);
-    return out;
-  }
-  return new Float32Array(copy.buffer, copy.byteOffset, dim);
+  // Copy into a fresh, exact-sized, 4-byte-aligned Float32Array so we never
+  // alias a pooled driver slab or throw on an unaligned byteOffset.
+  const out = new Float32Array(bytes.byteLength / FLOAT_BYTES);
+  new Uint8Array(out.buffer).set(bytes);
+  return out;
 }
 
 // -- vector maths ------------------------------------------------------------
@@ -108,29 +94,12 @@ function dot(a, b) {
 }
 
 function normalize(vec) {
-  const n = vec.length;
-  let s0 = 0;
-  let s1 = 0;
-  let s2 = 0;
-  let s3 = 0;
-  let i = 0;
-  const limit = n - 3;
-  for (; i < limit; i += 4) {
-    const v0 = vec[i];
-    const v1 = vec[i + 1];
-    const v2 = vec[i + 2];
-    const v3 = vec[i + 3];
-    s0 += v0 * v0;
-    s1 += v1 * v1;
-    s2 += v2 * v2;
-    s3 += v3 * v3;
-  }
-  let sumSq = (s0 + s1) + (s2 + s3);
-  for (; i < n; i++) sumSq += vec[i] * vec[i];
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i++) sumSq += vec[i] * vec[i];
   const norm = Math.sqrt(sumSq);
   if (norm === 0) return vec;
-  const out = new Float32Array(n);
-  for (let j = 0; j < n; j++) out[j] = vec[j] / norm;
+  const out = new Float32Array(vec.length);
+  for (let i = 0; i < vec.length; i++) out[i] = vec[i] / norm;
   return out;
 }
 
