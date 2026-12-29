@@ -214,7 +214,7 @@ async function run(job) {
     let thumbHashError = null;
     try {
       const { MAX_SIDE } = require('../utils/thumbHashMath');
-      const { data: thData, info: thInfo } = await sharp(data)
+      const { data: thData, info: thInfo } = await sharp(data, { failOn: 'none' })
         .resize(MAX_SIDE, MAX_SIDE, { fit: 'inside', withoutEnlargement: true })
         .ensureAlpha()
         .raw()
