@@ -339,26 +339,39 @@ function inverseMapper(params, width, height, out) {
   const angle = (params.straighten || 0) * Math.PI / 180;
   const cos = Math.cos(-angle);
   const sin = Math.sin(-angle);
-  const fcx = frame.width / 2;
-  const fcy = frame.height / 2;
+  const cropLeft = crop.left;
+  const cropTop = crop.top;
+  const frameWidth = frame.width;
+  const frameHeight = frame.height;
+  const flipH = Boolean(params.flipH);
+  const flipV = Boolean(params.flipV);
+  const fcx = frameWidth / 2;
+  const fcy = frameHeight / 2;
   const rotate = params.rotate || 0;
-  return (ox, oy) => {
+  return (ox, oy, target) => {
     // Output -> frame (straightened).
-    let x = crop.left + ox * sx;
-    let y = crop.top + oy * sy;
+    let x = cropLeft + ox * sx;
+    let y = cropTop + oy * sy;
     // Undo the straighten.
-    const rx = fcx + (x - fcx) * cos - (y - fcy) * sin;
-    const ry = fcy + (x - fcx) * sin + (y - fcy) * cos;
-    x = rx;
-    y = ry;
+    const dx = x - fcx;
+    const dy = y - fcy;
+    x = fcx + dx * cos - dy * sin;
+    y = fcy + dx * sin + dy * cos;
     // Undo the flips (applied in the rotated frame).
-    if (params.flipH) x = frame.width - x;
-    if (params.flipV) y = frame.height - y;
+    if (flipH) x = frameWidth - x;
+    if (flipV) y = frameHeight - y;
     // Undo the 90 degree rotation (clockwise).
-    if (rotate === 90) return { x: y, y: height - x };
-    if (rotate === 180) return { x: width - x, y: height - y };
-    if (rotate === 270) return { x: width - y, y: x };
-    return { x, y };
+    let outX = x;
+    let outY = y;
+    if (rotate === 90) { outX = y; outY = height - x; }
+    else if (rotate === 180) { outX = width - x; outY = height - y; }
+    else if (rotate === 270) { outX = width - y; outY = x; }
+    if (target) {
+      target.x = outX;
+      target.y = outY;
+      return target;
+    }
+    return { x: outX, y: outY };
   };
 }
 
@@ -485,9 +498,16 @@ const TUNING = Object.freeze({
 });
 const T = TUNING;
 
+const LN2 = Math.LN2;
+const LOG2E = Math.LOG2E;
+const INV_G0 = 1 / G0;
+const SRGB_INV_SCALE = 1 / (1 + T.srgb.offset);
+const SRGB_INV_GAMMA = 1 / T.srgb.gamma;
+const exp2 = (x) => Math.exp(x * LN2);
+
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
-const srgbToLinear = (c) => (c <= T.srgb.cut ? c / T.srgb.slope : ((c + T.srgb.offset) / (1 + T.srgb.offset)) ** T.srgb.gamma);
-const linearToSrgb = (l) => (l <= T.srgb.linearCut ? T.srgb.slope * l : (1 + T.srgb.offset) * l ** (1 / T.srgb.gamma) - T.srgb.offset);
+const srgbToLinear = (c) => (c <= T.srgb.cut ? c / T.srgb.slope : Math.exp(Math.log((c + T.srgb.offset) * SRGB_INV_SCALE) * T.srgb.gamma));
+const linearToSrgb = (l) => (l <= T.srgb.linearCut ? T.srgb.slope * l : (1 + T.srgb.offset) * Math.exp(Math.log(l) * SRGB_INV_GAMMA) - T.srgb.offset);
 const smoothstep = (a, b, x) => {
   const t = clamp01((x - a) / (b - a));
   return t * t * (3 - 2 * t);
@@ -595,7 +615,7 @@ function fitSigmoid(contrast = 1.5, black = 0.000152) {
 }
 const RAW_SIGMOID = fitSigmoid();
 const sigmoid = (x, s) => {
-  const p = (Math.max(0, x) + s.phi) ** s.n;
+  const p = Math.exp(Math.log((x > 0 ? x : 0) + s.phi) * s.n);
   return p / (p + s.e);
 };
 
@@ -609,7 +629,7 @@ function detailSigmas(sourceShortSide, outPerSource = 1) {
 const limiter = (d, s) => d / (1 + (d / s) * (d / s));
 // Leaves the faintest differences (noise) alone.
 const coring = (d, t) => (d * d) / (d * d + t * t);
-const levelOf = (y) => Math.log2(Math.max(y, MIN_LEVEL));
+const levelOf = (y) => Math.log(y > MIN_LEVEL ? y : MIN_LEVEL) * LOG2E;
 
 /** What the sliders work out to, once per edit; the per-pixel steps read it. */
 function prepare(params, { linear = false, exposureBias = 0 } = {}) {
@@ -668,17 +688,24 @@ function contrastLuminance(prep, y) {
   return prep.gamma === 1 || y <= 0 ? y : G0 * (y / G0) ** prep.gamma;
 }
 
+const SKIN_WIDTH_INV = 1 / T.skinWidth;
+const SKIN_CUTOFF = T.skinWidth * 6.4;
+
 /** How strongly a hue reads as skin (HSV hue near 25 degrees): 1 there, 0 far away. */
 function skinWeight(r, g, b) {
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
+  const max = r >= g ? (r >= b ? r : b) : (g >= b ? g : b);
+  const min = r <= g ? (r <= b ? r : b) : (g <= b ? g : b);
   if (max <= min) return 0;
   const d = max - min;
   let hue = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
   hue *= 60;
   if (hue < 0) hue += 360;
-  const away = Math.min(Math.abs(hue - T.skinHue), 360 - Math.abs(hue - T.skinHue));
-  return Math.exp(-(away / T.skinWidth) * (away / T.skinWidth));
+  let away = hue - T.skinHue;
+  if (away < 0) away = -away;
+  if (away > 180) away = 360 - away;
+  if (away >= SKIN_CUTOFF) return 0;
+  const scaled = away * SKIN_WIDTH_INV;
+  return Math.exp(-(scaled * scaled));
 }
 
 /**
@@ -699,11 +726,11 @@ function scenePixel(prep, r0, g0, b0, dc, ds, result = [0, 0, 0], loc = null) {
     const n = loc[7] / 100;
     const e = loc[0];
     if (t || n || e) {
-      r *= 2 ** (e + t * LOCAL_WB.temperature[0] + n * LOCAL_WB.tint[0]);
-      g *= 2 ** (e + t * LOCAL_WB.temperature[1] + n * LOCAL_WB.tint[1]);
-      b *= 2 ** (e + t * LOCAL_WB.temperature[2] + n * LOCAL_WB.tint[2]);
+      r *= exp2(e + t * LOCAL_WB.temperature[0] + n * LOCAL_WB.tint[0]);
+      g *= exp2(e + t * LOCAL_WB.temperature[1] + n * LOCAL_WB.tint[1]);
+      b *= exp2(e + t * LOCAL_WB.temperature[2] + n * LOCAL_WB.tint[2]);
     }
-    if (loc[1]) gamma = 2 ** (T.contrastGain * clampUnit(prep.contrast + loc[1] / 100));
+    if (loc[1]) gamma = exp2(T.contrastGain * clampUnit(prep.contrast + loc[1] / 100));
     highlights = clampUnit(highlights + loc[2] / 100);
     shadows = clampUnit(shadows + loc[3] / 100);
     whites = clampUnit(whites + loc[4] / 100);
@@ -713,81 +740,95 @@ function scenePixel(prep, r0, g0, b0, dc, ds, result = [0, 0, 0], loc = null) {
     lift = blacks > 0 ? Math.min(T.blacksLift * blacks, 0.5 * prep.whiteLight) : 0;
   }
   let y = luminance(r, g, b);
-  const level = levelOf(y);
-  const local = limiter(dc, T.localLimit);
+  const needsTone = Boolean(clarity || prep.sharpen || highlights || shadows || gamma !== 1 || whites || blacks);
+  if (needsTone) {
+    const y0 = y;
+    const hasExactLevel = y0 >= MIN_LEVEL;
+    const level = hasExactLevel ? Math.log(y0) * LOG2E : -16;
+    const local = dc ? limiter(dc, T.localLimit) : 0;
 
-  // Detail and tonal zones, one gain.
-  let detail = 0;
-  if (clarity || prep.sharpen) {
-    const gate = smoothstep(T.detailShadowGate[0], T.detailShadowGate[1], level)
-      * (prep.linear ? 1 : 1 - smoothstep(T.detailWhiteGate[0], T.detailWhiteGate[1], y));
-    if (clarity > 0) detail += T.clarityGain * clarity * local * coring(dc, T.clarityCore) * gate;
-    else if (clarity < 0) detail += T.claritySoften * clarity * dc;
-    if (prep.sharpen) detail += T.sharpenGain * prep.sharpen * limiter(ds, T.sharpenLimit) * coring(ds, T.sharpenCore) * gate;
-    detail /= 1 + Math.abs(detail);
-  }
-  const zone = level - T.zoneLocal * local - LOG_G0;
-  let shift = detail;
-  // Left darkens the bright zones (recovery), right brightens them.
-  if (highlights) {
-    let weight = smoothstep(T.highlightZone[0], T.highlightZone[1], zone);
-    // To the left on a JPEG the pull ends at white: what clipped has no
-    // detail to bring back and would only turn grey.
-    if (highlights < 0 && !prep.linear) weight *= 1 - smoothstep(prep.whiteZone - T.highlightTaper, prep.whiteZone, zone);
-    shift += T.zoneGain * highlights * weight;
-  }
-  if (shadows) {
-    shift += T.zoneGain * shadows * (1 - smoothstep(T.shadowZone[0], T.shadowZone[1], zone))
-      * (shadows > 0 ? smoothstep(T.shadowFloor[0], T.shadowFloor[1], zone) : 1);
-  }
-  if (shift) {
-    const gain = 2 ** shift;
-    r *= gain; g *= gain; b *= gain;
-  }
-
-  // Contrast around middle grey.
-  if (gamma !== 1) {
-    y = luminance(r, g, b);
-    if (y > 0) {
-      const gain = (G0 * (y / G0) ** gamma) / y;
+    // Detail and tonal zones, one gain.
+    let detail = 0;
+    if (clarity || prep.sharpen) {
+      const gate = smoothstep(T.detailShadowGate[0], T.detailShadowGate[1], level)
+        * (prep.linear ? 1 : 1 - smoothstep(T.detailWhiteGate[0], T.detailWhiteGate[1], y));
+      if (clarity > 0) detail += T.clarityGain * clarity * local * coring(dc, T.clarityCore) * gate;
+      else if (clarity < 0) detail += T.claritySoften * clarity * dc;
+      if (prep.sharpen) detail += T.sharpenGain * prep.sharpen * limiter(ds, T.sharpenLimit) * coring(ds, T.sharpenCore) * gate;
+      detail /= 1 + Math.abs(detail);
+    }
+    const zone = level - T.zoneLocal * local - LOG_G0;
+    let shift = detail;
+    // Left darkens the bright zones (recovery), right brightens them.
+    if (highlights) {
+      let weight = smoothstep(T.highlightZone[0], T.highlightZone[1], zone);
+      // To the left on a JPEG the pull ends at white: what clipped has no
+      // detail to bring back and would only turn grey.
+      if (highlights < 0 && !prep.linear) weight *= 1 - smoothstep(prep.whiteZone - T.highlightTaper, prep.whiteZone, zone);
+      shift += T.zoneGain * highlights * weight;
+    }
+    if (shadows) {
+      shift += T.zoneGain * shadows * (1 - smoothstep(T.shadowZone[0], T.shadowZone[1], zone))
+        * (shadows > 0 ? smoothstep(T.shadowFloor[0], T.shadowFloor[1], zone) : 1);
+    }
+    if (shift) {
+      const gain = exp2(shift);
       r *= gain; g *= gain; b *= gain;
+      y *= gain;
+    }
+
+    // Contrast around middle grey.
+    let postContrastLevel = hasExactLevel ? level + shift : NaN;
+    if (gamma !== 1) {
+      if (y > 0) {
+        const logYOverG0 = hasExactLevel ? (postContrastLevel - LOG_G0) * LN2 : Math.log(y * INV_G0);
+        const gain = Math.exp(logYOverG0 * (gamma - 1));
+        r *= gain; g *= gain; b *= gain;
+        y *= gain;
+        if (hasExactLevel) postContrastLevel = LOG_G0 + (postContrastLevel - LOG_G0) * gamma;
+      }
+    }
+
+    // Whites and blacks.
+    if (whites || blacks) {
+      const endLevel = hasExactLevel
+        ? (postContrastLevel > -16 ? postContrastLevel : -16)
+        : levelOf(y);
+      const end = endLevel - T.zoneLocal * local;
+      let ends = whites * smoothstep(prep.whiteLevel - T.whitesWindow, prep.whiteLevel, end);
+      if (blacks < 0) ends += T.blacksGain * blacks * (1 - smoothstep(prep.blackLevel, prep.blackLevel + T.blacksWindow, end));
+      if (ends) {
+        const gain = exp2(ends);
+        r *= gain; g *= gain; b *= gain;
+        y *= gain;
+      }
+      if (lift) {
+        // Blacks to the right: black is lifted, white is not.
+        const raise = lift * Math.max(0, 1 - y / prep.whiteLight);
+        r += raise; g += raise; b += raise;
+        y += raise;
+      }
     }
   }
 
-  // Whites and blacks.
-  if (whites || blacks) {
-    const end = levelOf(luminance(r, g, b)) - T.zoneLocal * local;
-    let ends = whites * smoothstep(prep.whiteLevel - T.whitesWindow, prep.whiteLevel, end);
-    if (blacks < 0) ends += T.blacksGain * blacks * (1 - smoothstep(prep.blackLevel, prep.blackLevel + T.blacksWindow, end));
-    if (ends) {
-      const gain = 2 ** ends;
-      r *= gain; g *= gain; b *= gain;
-    }
-    if (lift) {
-      // Blacks to the right: black is lifted, white is not.
-      const raise = lift * Math.max(0, 1 - luminance(r, g, b) / prep.whiteLight);
-      r += raise; g += raise; b += raise;
-    }
+  if (prep.bw) {
+    result[0] = y; result[1] = y; result[2] = y;
+    return result;
   }
 
   // Colour: chroma scaled around luminance, never below zero.
-  y = luminance(r, g, b);
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
+  const max = r >= g ? (r >= b ? r : b) : (g >= b ? g : b);
+  const min = r <= g ? (r <= b ? r : b) : (g <= b ? g : b);
   let k = 1 + saturation;
   if (prep.vibrance > 0) {
-    const chroma = (max - min) / Math.max(max, 1e-6);
+    const chroma = (max - min) / (max > 1e-6 ? max : 1e-6);
     k *= 1 + prep.vibrance * (1 - chroma) * (1 - chroma) * (1 - T.vibranceSkin * skinWeight(r, g, b));
   } else if (prep.vibrance < 0) {
-    k *= 1 + prep.vibrance * smoothstep(T.vibranceFade[0], T.vibranceFade[1], (max - min) / Math.max(max, 1e-6));
+    k *= 1 + prep.vibrance * smoothstep(T.vibranceFade[0], T.vibranceFade[1], (max - min) / (max > 1e-6 ? max : 1e-6));
   }
   if (min < 0 && y > 0) k = Math.min(k, y / (y - min));
   if (k !== 1) {
     r = y + k * (r - y); g = y + k * (g - y); b = y + k * (b - y);
-  }
-  if (prep.bw) {
-    const l = luminance(r, g, b);
-    r = l; g = l; b = l;
   }
   result[0] = r; result[1] = g; result[2] = b;
   return result;
@@ -854,20 +895,33 @@ function applyLut(lut, amount, rgb) {
   const n = lut.size;
   const last = n - 1;
   const data = lut.data;
-  const at = (v) => {
-    const p = (v < 0 ? 0 : v > 1 ? 1 : v) * last;
-    const i = p >= last ? last - 1 : Math.floor(p);
-    return [i, p - i];
-  };
-  const [r0, fr] = at(rgb[0]);
-  const [g0, fg] = at(rgb[1]);
-  const [b0, fb] = at(rgb[2]);
+  const r = rgb[0];
+  const g = rgb[1];
+  const b = rgb[2];
+  const pr = (r < 0 ? 0 : r > 1 ? 1 : r) * last;
+  const r0 = pr >= last ? last - 1 : pr | 0;
+  const fr = pr - r0;
+  const pg = (g < 0 ? 0 : g > 1 ? 1 : g) * last;
+  const g0 = pg >= last ? last - 1 : pg | 0;
+  const fg = pg - g0;
+  const pb = (b < 0 ? 0 : b > 1 ? 1 : b) * last;
+  const b0 = pb >= last ? last - 1 : pb | 0;
+  const fb = pb - b0;
+  const strideG = n * 3;
+  const strideB = n * strideG;
+  const i000 = b0 * strideB + g0 * strideG + r0 * 3;
+  const i100 = i000 + 3;
+  const i010 = i000 + strideG;
+  const i110 = i010 + 3;
+  const i001 = i000 + strideB;
+  const i101 = i001 + 3;
+  const i011 = i001 + strideG;
+  const i111 = i011 + 3;
   for (let c = 0; c < 3; c++) {
-    const v = (r, g, b) => data[((b * n + g) * n + r) * 3 + c];
-    const x00 = v(r0, g0, b0) + (v(r0 + 1, g0, b0) - v(r0, g0, b0)) * fr;
-    const x10 = v(r0, g0 + 1, b0) + (v(r0 + 1, g0 + 1, b0) - v(r0, g0 + 1, b0)) * fr;
-    const x01 = v(r0, g0, b0 + 1) + (v(r0 + 1, g0, b0 + 1) - v(r0, g0, b0 + 1)) * fr;
-    const x11 = v(r0, g0 + 1, b0 + 1) + (v(r0 + 1, g0 + 1, b0 + 1) - v(r0, g0 + 1, b0 + 1)) * fr;
+    const x00 = data[i000 + c] + (data[i100 + c] - data[i000 + c]) * fr;
+    const x10 = data[i010 + c] + (data[i110 + c] - data[i010 + c]) * fr;
+    const x01 = data[i001 + c] + (data[i101 + c] - data[i001 + c]) * fr;
+    const x11 = data[i011 + c] + (data[i111 + c] - data[i011 + c]) * fr;
     const y0 = x00 + (x10 - x00) * fg;
     const y1 = x01 + (x11 - x01) * fg;
     const looked = y0 + (y1 - y0) * fb;
@@ -890,7 +944,7 @@ function filterStep(params, lut) {
 }
 
 /** The shoulder's boost for a pixel's local sliders (outputPixel). */
-const localBoost = (loc) => (loc && loc[0] > 0 ? 2 ** loc[0] : 1);
+const localBoost = (loc) => (loc && loc[0] > 0 ? exp2(loc[0]) : 1);
 
 /**
  * One pixel by the formulas (the CPU reference): `rgb` as stored (0..1),
@@ -921,21 +975,62 @@ function boxesForGauss(sigma) {
   return Array.from({ length: n }, (_, i) => (i < m ? wl : wu));
 }
 
-function boxPass(src, dst, width, height, radius, horizontal) {
-  const lines = horizontal ? height : width;
-  const length = horizontal ? width : height;
-  const step = horizontal ? 1 : width;
+function boxPassH(src, dst, width, height, radius) {
   const span = 2 * radius + 1;
-  const last = length - 1;
-  for (let line = 0; line < lines; line++) {
-    const base = horizontal ? line * width : line;
-    // The window of the first sample, edges repeated: indices -r..r clamped.
-    let sum = 0;
-    for (let j = -radius; j <= radius; j++) sum += src[base + Math.min(last, Math.max(0, j)) * step];
-    for (let i = 0; i < length; i++) {
-      dst[base + i * step] = Math.round(sum / span);
-      // Slide: in comes i + r + 1, out goes i - r (both clamped).
-      sum += src[base + Math.min(last, i + radius + 1) * step] - src[base + Math.max(0, i - radius) * step];
+  const last = width - 1;
+  const fast = width > span;
+  const midEnd = last - radius;
+  for (let y = 0; y < height; y++) {
+    const base = y * width;
+    if (fast) {
+      const firstVal = src[base];
+      const lastVal = src[base + last];
+      let sum = (radius + 1) * firstVal;
+      for (let j = 1; j <= radius; j++) sum += src[base + j];
+      for (let i = 0; i < radius; i++) {
+        dst[base + i] = Math.round(sum / span);
+        sum += src[base + i + radius + 1] - firstVal;
+      }
+      for (let i = radius; i < midEnd; i++) {
+        dst[base + i] = Math.round(sum / span);
+        sum += src[base + i + radius + 1] - src[base + i - radius];
+      }
+      for (let i = midEnd; i < width; i++) {
+        dst[base + i] = Math.round(sum / span);
+        sum += lastVal - src[base + i - radius];
+      }
+    } else {
+      let sum = 0;
+      for (let j = -radius; j <= radius; j++) sum += src[base + (j < 0 ? 0 : j > last ? last : j)];
+      for (let i = 0; i < width; i++) {
+        dst[base + i] = Math.round(sum / span);
+        const addIdx = i + radius + 1;
+        const subIdx = i - radius;
+        sum += src[base + (addIdx > last ? last : addIdx)] - src[base + (subIdx < 0 ? 0 : subIdx)];
+      }
+    }
+  }
+}
+
+function boxPassV(src, dst, width, height, radius, acc) {
+  const span = 2 * radius + 1;
+  const lastY = height - 1;
+  const initWeight = radius + 1;
+  for (let x = 0; x < width; x++) acc[x] = initWeight * src[x];
+  for (let j = 1; j <= radius; j++) {
+    const row = (j < lastY ? j : lastY) * width;
+    for (let x = 0; x < width; x++) acc[x] += src[row + x];
+  }
+  for (let y = 0; y < height; y++) {
+    const outRow = y * width;
+    const addY = y + radius + 1;
+    const subY = y - radius;
+    const addRow = (addY < lastY ? addY : lastY) * width;
+    const subRow = (subY > 0 ? subY : 0) * width;
+    for (let x = 0; x < width; x++) {
+      const s = acc[x];
+      dst[outRow + x] = Math.round(s / span);
+      acc[x] = s + src[addRow + x] - src[subRow + x];
     }
   }
 }
@@ -946,15 +1041,23 @@ function boxPass(src, dst, width, height, radius, horizontal) {
  * implementation gets the same numbers.
  */
 function blurPlane(plane, scratch, width, height, sigma) {
-  for (const size of boxesForGauss(sigma)) {
-    const radius = (size - 1) / 2;
-    boxPass(plane, scratch, width, height, radius, true);
-    boxPass(scratch, plane, width, height, radius, false);
+  if (width <= 0 || height <= 0) return;
+  const boxes = boxesForGauss(sigma);
+  let maxSpan = 1;
+  for (let i = 0; i < boxes.length; i++) if (boxes[i] > maxSpan) maxSpan = boxes[i];
+  if (maxSpan <= 1) return;
+  const acc = (plane instanceof Int16Array && maxSpan <= 60000) ? new Int32Array(width) : new Float64Array(width);
+  for (let i = 0; i < boxes.length; i++) {
+    const radius = (boxes[i] - 1) / 2;
+    if (radius <= 0) continue;
+    boxPassH(plane, scratch, width, height, radius);
+    boxPassV(scratch, plane, width, height, radius, acc);
   }
 }
 
 // Log luminance in the detail planes: 1/1024 EV steps in an Int16.
 const LEVEL_SCALE = 1024;
+const INV_LEVEL_SCALE = 1 / LEVEL_SCALE;
 const quantLevel = (y) => Math.max(-32768, Math.min(32767, Math.round(levelOf(y) * LEVEL_SCALE)));
 
 // ----------------------------------------------------------------- render
@@ -985,24 +1088,23 @@ function sampleBilinear(src, width, height, channels, x, y, out) {
   }
 }
 
+// Whole 8-bit sRGB values -> linear light, built once.
+const SRGB_DECODE_TABLE = Float64Array.from({ length: 256 }, (_, i) => srgbToLinear(i / 255));
+
 /**
  * Linear display light -> 8-bit sRGB through a 16384-step table with linear
- * interpolation: within half a level of the formula everywhere.
+ * interpolation: within half a level of the formula everywhere. Built once.
  */
-function encoder() {
-  const steps = 16384;
-  const table = Float64Array.from({ length: steps + 1 }, (_, i) => linearToSrgb(i / steps) * 255);
-  const level = (v) => {
-    if (!(v > 0)) return 0;
-    if (v >= 1) return 255;
-    const p = v * steps;
-    const i = p | 0;
-    return table[i] + (table[i + 1] - table[i]) * (p - i);
-  };
-  const encode = (v) => Math.round(level(v));
-  // The encoded value before rounding (0..1), which a filter takes.
-  encode.unrounded = (v) => level(v) / 255;
-  return encode;
+const ENCODER_STEPS = 16384;
+const ENCODER_TABLE = Float64Array.from({ length: ENCODER_STEPS + 1 }, (_, i) => linearToSrgb(i / ENCODER_STEPS) * 255);
+const INV_255 = 1 / 255;
+
+function encodeLevel(v) {
+  if (!(v > 0)) return 0;
+  if (v >= 1) return 255;
+  const p = v * ENCODER_STEPS;
+  const i = p | 0;
+  return ENCODER_TABLE[i] + (ENCODER_TABLE[i + 1] - ENCODER_TABLE[i]) * (p - i);
 }
 
 /**
@@ -1016,7 +1118,12 @@ function encoder() {
  * the edit needs them, three 2-byte detail planes of the output size.
  */
 function renderEdit(src, width, height, channels, params, { maxPixels = Infinity, linear = false, exposureBias = 0, lut = null, retouchBudgetBytes = Infinity } = {}) {
-  const filter = filterStep(params, lut);
+  const hasFilter = Boolean(params.filter);
+  let filterAmount = 0;
+  if (hasFilter) {
+    if (!lut || !lut.data || lut.size < 2) throw new Error('The edit names a filter whose LUT was not given');
+    filterAmount = params.filter.amount / 100;
+  }
   // The retouch first, on the source itself (handed to this render, not shared);
   // a spot past `retouchBudgetBytes` throws RETOUCH_TOO_LARGE.
   if (localWork.hasRetouch(params)) {
@@ -1025,36 +1132,17 @@ function renderEdit(src, width, height, channels, params, { maxPixels = Infinity
   // The masks, evaluated at each output pixel's source point.
   const masks = localWork.compileMasks(params.masks, width, height);
   const loc = masks ? new Float64Array(localWork.LOCAL_KEYS.length) : null;
-  let atX = 0;
-  let atY = 0;
   const out = outputSize(params, width, height, { maxPixels });
+  const outWidth = out.width;
+  const outHeight = out.height;
   const map = inverseMapper(params, width, height, out);
+  const mapPt = { x: 0, y: 0 };
   const prep = prepare(params, { linear, exposureBias });
-  const scale = linear ? 65535 : 255;
-  const n = out.width * out.height;
+  const invScale = 1 / (linear ? 65535 : 255);
+  const n = outWidth * outHeight;
   const px = [0, 0, 0];
-  const plain = !hasGeometry(params) && out.width === width && out.height === height;
-  // Whole 8-bit values decode through a table; a sample between pixels by the formula.
-  const table = linear ? null : Float64Array.from({ length: 256 }, (_, i) => srgbToLinear(i / 255));
-  const sample = (x, y) => {
-    if (plain) {
-      atX = x + 0.5;
-      atY = y + 0.5;
-      const s = (y * width + x) * channels;
-      if (table) {
-        px[0] = table[src[s]]; px[1] = table[src[s + 1]]; px[2] = table[src[s + 2]];
-        return;
-      }
-      px[0] = src[s]; px[1] = src[s + 1]; px[2] = src[s + 2];
-    } else {
-      const p = map(x + 0.5, y + 0.5);
-      atX = p.x;
-      atY = p.y;
-      sampleBilinear(src, width, height, channels, p.x, p.y, px);
-    }
-    px[0] = decode(prep, px[0] / scale); px[1] = decode(prep, px[1] / scale); px[2] = decode(prep, px[2] / scale);
-  };
-  const encode = encoder();
+  const plain = !hasGeometry(params) && outWidth === width && outHeight === height;
+  const plainSrgb = plain && !linear;
   const rgb = [0, 0, 0];
 
   let level = null;
@@ -1062,45 +1150,96 @@ function renderEdit(src, width, height, channels, params, { maxPixels = Infinity
   let sharpenBlur = null;
   if (usesDetail(prep)) {
     level = new Int16Array(n);
-    for (let y = 0, i = 0; y < out.height; y++) {
-      for (let x = 0; x < out.width; x++, i++) {
-        sample(x, y);
-        level[i] = quantLevel(luminance(px[0], px[1], px[2]));
+    if (plainSrgb) {
+      for (let i = 0, s = 0; i < n; i++, s += channels) {
+        const yVal = LUMA[0] * SRGB_DECODE_TABLE[src[s]]
+          + LUMA[1] * SRGB_DECODE_TABLE[src[s + 1]]
+          + LUMA[2] * SRGB_DECODE_TABLE[src[s + 2]];
+        level[i] = quantLevel(yVal);
+      }
+    } else if (plain) {
+      const linearScale = invScale * prep.baseline;
+      for (let i = 0, s = 0; i < n; i++, s += channels) {
+        const yVal = (LUMA[0] * src[s] + LUMA[1] * src[s + 1] + LUMA[2] * src[s + 2]) * linearScale;
+        level[i] = quantLevel(yVal);
+      }
+    } else {
+      for (let y = 0, i = 0; y < outHeight; y++) {
+        const oy = y + 0.5;
+        for (let x = 0; x < outWidth; x++, i++) {
+          map(x + 0.5, oy, mapPt);
+          sampleBilinear(src, width, height, channels, mapPt.x, mapPt.y, px);
+          const rIn = decode(prep, px[0] * invScale);
+          const gIn = decode(prep, px[1] * invScale);
+          const bIn = decode(prep, px[2] * invScale);
+          level[i] = quantLevel(LUMA[0] * rIn + LUMA[1] * gIn + LUMA[2] * bIn);
+        }
       }
     }
-    const sigmas = detailSigmas(Math.min(width, height), out.width / out.crop.width);
+    const sigmas = detailSigmas(Math.min(width, height), outWidth / out.crop.width);
     const scratch = new Int16Array(n);
     clarityBlur = Int16Array.from(level);
-    blurPlane(clarityBlur, scratch, out.width, out.height, sigmas.clarity);
+    blurPlane(clarityBlur, scratch, outWidth, outHeight, sigmas.clarity);
     if (prep.sharpen) {
       sharpenBlur = Int16Array.from(level);
-      blurPlane(sharpenBlur, scratch, out.width, out.height, sigmas.sharpen);
+      blurPlane(sharpenBlur, scratch, outWidth, outHeight, sigmas.sharpen);
     }
   }
 
-  const data = Buffer.alloc(n * 3);
-  for (let y = 0, i = 0; y < out.height; y++) {
-    for (let x = 0; x < out.width; x++, i++) {
-      sample(x, y);
-      const dc = level ? (level[i] - clarityBlur[i]) / LEVEL_SCALE : 0;
-      const ds = sharpenBlur ? (level[i] - sharpenBlur[i]) / LEVEL_SCALE : 0;
+  const data = Buffer.allocUnsafe(n * 3);
+  const linearScale = invScale * prep.baseline;
+  for (let y = 0, i = 0; y < outHeight; y++) {
+    const oy = y + 0.5;
+    for (let x = 0; x < outWidth; x++, i++) {
+      let rIn;
+      let gIn;
+      let bIn;
+      let atX;
+      let atY;
+      if (plainSrgb) {
+        atX = x + 0.5;
+        atY = oy;
+        const s = i * channels;
+        rIn = SRGB_DECODE_TABLE[src[s]];
+        gIn = SRGB_DECODE_TABLE[src[s + 1]];
+        bIn = SRGB_DECODE_TABLE[src[s + 2]];
+      } else if (plain) {
+        atX = x + 0.5;
+        atY = oy;
+        const s = i * channels;
+        rIn = src[s] * linearScale;
+        gIn = src[s + 1] * linearScale;
+        bIn = src[s + 2] * linearScale;
+      } else {
+        map(x + 0.5, oy, mapPt);
+        atX = mapPt.x;
+        atY = mapPt.y;
+        sampleBilinear(src, width, height, channels, atX, atY, px);
+        rIn = decode(prep, px[0] * invScale);
+        gIn = decode(prep, px[1] * invScale);
+        bIn = decode(prep, px[2] * invScale);
+      }
+      const dc = level ? (level[i] - clarityBlur[i]) * INV_LEVEL_SCALE : 0;
+      const ds = sharpenBlur ? (level[i] - sharpenBlur[i]) * INV_LEVEL_SCALE : 0;
       const here = masks && localWork.localAt(masks, atX, atY, loc) ? loc : null;
-      outputPixel(prep, scenePixel(prep, px[0], px[1], px[2], dc, ds, rgb, here), localBoost(here));
+      outputPixel(prep, scenePixel(prep, rIn, gIn, bIn, dc, ds, rgb, here), localBoost(here));
       const o = i * 3;
-      if (filter) {
-        rgb[0] = encode.unrounded(rgb[0]); rgb[1] = encode.unrounded(rgb[1]); rgb[2] = encode.unrounded(rgb[2]);
-        filter(rgb);
+      if (hasFilter) {
+        rgb[0] = encodeLevel(rgb[0]) * INV_255;
+        rgb[1] = encodeLevel(rgb[1]) * INV_255;
+        rgb[2] = encodeLevel(rgb[2]) * INV_255;
+        applyLut(lut, filterAmount, rgb);
         data[o] = Math.round(clamp01(rgb[0]) * 255);
         data[o + 1] = Math.round(clamp01(rgb[1]) * 255);
         data[o + 2] = Math.round(clamp01(rgb[2]) * 255);
-        continue;
+      } else {
+        data[o] = Math.round(encodeLevel(rgb[0]));
+        data[o + 1] = Math.round(encodeLevel(rgb[1]));
+        data[o + 2] = Math.round(encodeLevel(rgb[2]));
       }
-      data[o] = encode(rgb[0]);
-      data[o + 1] = encode(rgb[1]);
-      data[o + 2] = encode(rgb[2]);
     }
   }
-  return { data, width: out.width, height: out.height };
+  return { data, width: outWidth, height: outHeight };
 }
 
 // --------------------------------------------------------------- auto tone
