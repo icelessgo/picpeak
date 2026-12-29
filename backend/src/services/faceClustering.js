@@ -23,11 +23,14 @@
  * that true.
  */
 
+const os = require('os');
+const { types } = require('util');
 const { db } = require('../database/db');
 const logger = require('../utils/logger');
 const { getThresholds } = require('./faceSettings');
 
 const FLOAT_BYTES = 4;
+const IS_LITTLE_ENDIAN = os.endianness() === 'LE';
 
 // -- serialization -----------------------------------------------------------
 
@@ -44,31 +47,90 @@ function packEmbedding(vec) {
 function unpackEmbedding(buf) {
   if (!buf) return null;
   // Postgres bytea comes back as Buffer; SQLite may hand back a Uint8Array.
-  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
-  if (b.length % FLOAT_BYTES !== 0) return null;
+  // Only accept raw byte containers (Buffer, Uint8Array, ArrayBuffer,
+  // SharedArrayBuffer) so malformed rows never throw or silently reinterpret
+  // strings/objects/typed-arrays.
+  let bytes;
+  if (buf instanceof Uint8Array || types.isUint8Array(buf)) {
+    bytes = buf;
+  } else if (types.isAnyArrayBuffer(buf)) {
+    bytes = new Uint8Array(buf);
+  } else {
+    return null;
+  }
+  if (bytes.byteLength % FLOAT_BYTES !== 0) return null;
+  const dim = bytes.byteLength / FLOAT_BYTES;
+  if (!IS_LITTLE_ENDIAN) {
+    const out = new Float32Array(dim);
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let i = 0; i < dim; i++) out[i] = dv.getFloat32(i * FLOAT_BYTES, true);
+    return out;
+  }
   // Copy rather than aliasing: a Buffer from the driver may be a view into a
   // larger pooled allocation, and Float32Array over an unaligned offset
-  // throws.
-  const copy = Buffer.from(b);
-  return new Float32Array(copy.buffer, copy.byteOffset, copy.length / FLOAT_BYTES);
+  // throws. Buffer.from(Uint8Array) always copies (unlike Buffer.from(ArrayBuffer)).
+  const copy = Buffer.from(bytes);
+  if ((copy.byteOffset & 3) !== 0) {
+    const out = new Float32Array(dim);
+    new Uint8Array(out.buffer).set(copy);
+    return out;
+  }
+  return new Float32Array(copy.buffer, copy.byteOffset, dim);
 }
 
 // -- vector maths ------------------------------------------------------------
 
 function dot(a, b) {
-  let sum = 0;
-  const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) sum += a[i] * b[i];
+  const n = a.length < b.length ? a.length : b.length;
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
+  let s4 = 0;
+  let s5 = 0;
+  let s6 = 0;
+  let s7 = 0;
+  let i = 0;
+  const limit = n - 7;
+  for (; i < limit; i += 8) {
+    s0 += a[i] * b[i];
+    s1 += a[i + 1] * b[i + 1];
+    s2 += a[i + 2] * b[i + 2];
+    s3 += a[i + 3] * b[i + 3];
+    s4 += a[i + 4] * b[i + 4];
+    s5 += a[i + 5] * b[i + 5];
+    s6 += a[i + 6] * b[i + 6];
+    s7 += a[i + 7] * b[i + 7];
+  }
+  let sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+  for (; i < n; i++) sum += a[i] * b[i];
   return sum;
 }
 
 function normalize(vec) {
-  let sumSq = 0;
-  for (let i = 0; i < vec.length; i++) sumSq += vec[i] * vec[i];
+  const n = vec.length;
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
+  let i = 0;
+  const limit = n - 3;
+  for (; i < limit; i += 4) {
+    const v0 = vec[i];
+    const v1 = vec[i + 1];
+    const v2 = vec[i + 2];
+    const v3 = vec[i + 3];
+    s0 += v0 * v0;
+    s1 += v1 * v1;
+    s2 += v2 * v2;
+    s3 += v3 * v3;
+  }
+  let sumSq = (s0 + s1) + (s2 + s3);
+  for (; i < n; i++) sumSq += vec[i] * vec[i];
   const norm = Math.sqrt(sumSq);
   if (norm === 0) return vec;
-  const out = new Float32Array(vec.length);
-  for (let i = 0; i < vec.length; i++) out[i] = vec[i] / norm;
+  const out = new Float32Array(n);
+  for (let j = 0; j < n; j++) out[j] = vec[j] / norm;
   return out;
 }
 
