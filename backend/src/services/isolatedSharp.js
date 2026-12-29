@@ -266,13 +266,31 @@ async function execute(entry) {
     }
     if (entry.job.includeThumbHash) {
       let thumbHash = null;
-      if (result.thumbRaw && result.thumbRaw.width > 0 && result.thumbRaw.height > 0) {
+      const { rgbaToThumbHash, MAX_SIDE } = require('../utils/thumbHashMath');
+      const w = result.thumbRaw?.width;
+      const h = result.thumbRaw?.height;
+      if (Number.isInteger(w) && Number.isInteger(h) && w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE) {
+        const expectedBytes = w * h * 4;
+        let handle = null;
         try {
-          const { rgbaToThumbHash } = require('../utils/thumbHashMath');
-          const rgba = await fs.readFile(`${output}.thumb`);
-          thumbHash = Buffer.from(rgbaToThumbHash(result.thumbRaw.width, result.thumbRaw.height, rgba)).toString('base64');
+          handle = await fs.open(`${output}.thumb`, 'r');
+          const thumbStat = await handle.stat();
+          if (thumbStat.isFile() && thumbStat.size === expectedBytes) {
+            const rgba = Buffer.allocUnsafe(expectedBytes);
+            let filled = 0;
+            while (filled < expectedBytes) {
+              const { bytesRead } = await handle.read(rgba, filled, expectedBytes - filled, filled);
+              if (bytesRead === 0) break;
+              filled += bytesRead;
+            }
+            if (filled === expectedBytes) {
+              thumbHash = Buffer.from(rgbaToThumbHash(w, h, rgba)).toString('base64');
+            }
+          }
         } catch (err) {
           logger.debug(`ThumbHash encoding failed: ${err?.message || err}`);
+        } finally {
+          if (handle) await handle.close().catch(() => {});
         }
       }
       return { data: buffer, info: decode(result.info), thumbHash };
